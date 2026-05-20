@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SQLチューニング デモ ─ インデックスの効果検証</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+<style>
+  :root {
+    --ink: #1a2332;
+    --paper: #f4f1ea;
+    --accent: #c8453a;
+    --accent2: #2d6a5a;
+    --gold: #b8923f;
+    --line: #d6cfc0;
+    --slow: #c8453a;
+    --fast: #2d6a5a;
+    --mono: 'Courier New', monospace;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    background: var(--paper);
+    color: var(--ink);
+    line-height: 1.7;
+    background-image: radial-gradient(var(--line) 0.5px, transparent 0.5px);
+    background-size: 18px 18px;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 32px 20px 80px; }
+  header {
+    border-bottom: 3px double var(--ink);
+    padding-bottom: 20px;
+    margin-bottom: 28px;
+  }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 3px;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+  h1 { font-size: 30px; font-weight: 800; letter-spacing: -0.5px; line-height: 1.25; }
+  .sub { margin-top: 10px; font-size: 14px; color: #5a5448; }
+  .badge {
+    display: inline-block;
+    background: var(--ink);
+    color: var(--paper);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 10px;
+    border-radius: 2px;
+    margin-right: 6px;
+    letter-spacing: 1px;
+  }
+  .intro {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--gold);
+    padding: 18px 20px;
+    margin-bottom: 28px;
+    font-size: 14px;
+  }
+  .intro b { color: var(--accent2); }
+  .status {
+    font-family: var(--mono);
+    font-size: 13px;
+    padding: 10px 14px;
+    background: var(--ink);
+    color: #8fd9c4;
+    border-radius: 3px;
+    margin-bottom: 24px;
+  }
+  .section-title {
+    font-size: 13px;
+    font-family: var(--mono);
+    letter-spacing: 2px;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin: 32px 0 14px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  button {
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 13px 20px;
+    border: 2px solid var(--ink);
+    background: #fff;
+    color: var(--ink);
+    cursor: pointer;
+    border-radius: 3px;
+    transition: all 0.15s;
+    box-shadow: 3px 3px 0 var(--ink);
+  }
+  button:hover:not(:disabled) { transform: translate(-1px,-1px); box-shadow: 4px 4px 0 var(--ink); }
+  button:active:not(:disabled) { transform: translate(2px,2px); box-shadow: 1px 1px 0 var(--ink); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; box-shadow: none; }
+  button.primary { background: var(--ink); color: var(--paper); }
+  button.idx { border-color: var(--accent2); color: var(--accent2); box-shadow: 3px 3px 0 var(--accent2); }
+  button.idx.on { background: var(--accent2); color: #fff; }
+
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 18px; }
+  @media (max-width: 640px){ .cards { grid-template-columns: 1fr; } }
+  .card {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 18px;
+    position: relative;
+    overflow: hidden;
+  }
+  .card.slow { border-top: 4px solid var(--slow); }
+  .card.fast { border-top: 4px solid var(--fast); }
+  .card h3 { font-size: 15px; margin-bottom: 4px; }
+  .card .tag { font-family: var(--mono); font-size: 11px; color: #8a8a8a; }
+  .card .tag-slow { color: var(--slow); font-family: var(--mono); font-size: 11px; letter-spacing:1px; }
+  .card .tag-fast { color: var(--fast); font-family: var(--mono); font-size: 11px; letter-spacing:1px; }
+  .time {
+    font-family: var(--mono);
+    font-size: 38px;
+    font-weight: 700;
+    margin: 10px 0 2px;
+    letter-spacing: -1px;
+  }
+  .time.slow { color: var(--slow); }
+  .time.fast { color: var(--fast); }
+  .time .unit { font-size: 16px; color: #888; }
+  .time .pending { font-size: 20px; color: #bbb; }
+  .rowcount { font-size: 12px; color: #777; font-family: var(--mono); }
+  .bar-track { height: 8px; background: #eee; border-radius: 4px; margin-top: 12px; overflow: hidden; }
+  .bar { height: 100%; width: 0; transition: width 0.6s ease; }
+  .bar.slow { background: var(--slow); }
+  .bar.fast { background: var(--fast); }
+
+  .verdict {
+    margin-top: 18px;
+    background: var(--ink);
+    color: var(--paper);
+    padding: 18px 20px;
+    border-radius: 4px;
+    display: none;
+  }
+  .verdict.show { display: block; animation: pop 0.4s ease; }
+  @keyframes pop { from { opacity:0; transform: translateY(8px);} to {opacity:1; transform:none;} }
+  .verdict .big { font-size: 28px; font-weight: 800; color: var(--gold); }
+  .verdict .big span { font-size: 15px; color: var(--paper); font-weight: 400; }
+
+  pre {
+    background: #1a2332;
+    color: #d9e6e1;
+    font-family: var(--mono);
+    font-size: 13px;
+    padding: 14px 16px;
+    border-radius: 4px;
+    overflow-x: auto;
+    margin: 10px 0;
+    line-height: 1.5;
+  }
+  pre .kw { color: #f0a868; }
+  pre .cmt { color: #6b8f82; font-style: italic; }
+  .explain {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 18px 20px;
+    margin-top: 14px;
+    font-size: 14px;
+  }
+  .explain h4 { font-size: 14px; color: var(--accent2); margin-bottom: 8px; font-family: var(--mono); letter-spacing:1px;}
+  .explain ul { margin: 8px 0 0 18px; }
+  .explain li { margin-bottom: 6px; }
+  .plan-box { display:none; }
+  .plan-box.show { display:block; }
+  table.plan { width:100%; border-collapse: collapse; font-family: var(--mono); font-size:12px; margin-top:8px;}
+  table.plan td, table.plan th { border:1px solid var(--line); padding:6px 8px; text-align:left;}
+  table.plan th { background: var(--ink); color: var(--paper); }
+  footer {
+    margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--line);
+    font-size: 12px; color: #888; font-family: var(--mono);
+  }
+  .speaker {
+    background: #fffbf0;
+    border: 1px dashed var(--gold);
+    border-radius: 4px;
+    padding: 16px 18px;
+    margin-top: 28px;
+    font-size: 13.5px;
+  }
+  .speaker h4 { color: var(--gold); font-size:12px; letter-spacing:2px; font-family:var(--mono); margin-bottom:8px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="kicker">SQL Performance Tuning · Demo</div>
+    <h1>インデックスの効果検証デモ</h1>
+    <div class="sub">
+      <span class="badge">SQLite (PostgreSQL系構文)</span>
+      <span class="badge">ブラウザ完結</span>
+      同じ結果を返す検索が、インデックスの有無でどれだけ速度が変わるかを実測します。
+    </div>
+  </header>
+
+  <div class="intro">
+    このデモは、<b>10万件の職員データ</b>に対して「ある所属コードの職員を検索する」処理を、
+    <b>インデックスなし</b>と<b>インデックスあり</b>で実行し、実際の処理時間を計測して比較するものです。
+    数字は固定値ではなく、ボタンを押すたびにブラウザ上で本物のSQLを実行した<b>実測値</b>です。
+  </div>
+
+  <div class="status" id="status">⏳ データベースを初期化しています...</div>
+
+  <div class="section-title">▸ STEP 1 ─ 計測する</div>
+  <div class="controls">
+    <button class="primary" id="runSlow" disabled>① インデックスなしで検索</button>
+    <button class="idx" id="toggleIdx" disabled>② インデックスを作成する</button>
+    <button class="primary" id="runFast" disabled>③ インデックスありで検索</button>
+    <button id="reset" disabled>リセット</button>
+  </div>
+
+  <div class="cards">
+    <div class="card slow">
+      <span class="tag-slow">● WITHOUT INDEX</span>
+      <h3>インデックスなし</h3>
+      <div class="time slow" id="timeSlow"><span class="pending">未計測</span></div>
+      <div class="rowcount" id="rowsSlow">&nbsp;</div>
+      <div class="bar-track"><div class="bar slow" id="barSlow"></div></div>
+    </div>
+    <div class="card fast">
+      <span class="tag-fast">● WITH INDEX</span>
+      <h3>インデックスあり</h3>
+      <div class="time fast" id="timeFast"><span class="pending">未計測</span></div>
+      <div class="rowcount" id="rowsFast">&nbsp;</div>
+      <div class="bar-track"><div class="bar fast" id="barFast"></div></div>
+    </div>
+  </div>
+
+  <div class="verdict" id="verdict">
+    <div class="big" id="speedup">─</div>
+    <div id="verdictText"></div>
+  </div>
+
+  <div class="section-title">▸ STEP 2 ─ 何をしたのか</div>
+
+  <div class="explain">
+    <h4>実行したSQL</h4>
+    <p style="font-size:13px;color:#666;margin-bottom:4px;">検索クエリ(両方とも同じ):</p>
+    <pre><span class="kw">SELECT</span> * <span class="kw">FROM</span> staff <span class="kw">WHERE</span> dept_code = <span class="kw">'D0457'</span>;</pre>
+    <p style="font-size:13px;color:#666;margin:10px 0 4px;">②で作成したインデックス:</p>
+    <pre><span class="cmt">-- 検索条件のカラムに索引を作る</span>
+<span class="kw">CREATE INDEX</span> idx_dept <span class="kw">ON</span> staff(dept_code);</pre>
+  </div>
+
+  <div class="explain">
+    <h4>なぜ速くなるのか</h4>
+    <ul>
+      <li><b>インデックスなし</b>:DBは10万件を1件ずつ全部チェックします(フルスキャン)。本の最初から最後まで全ページめくって探すイメージです。</li>
+      <li><b>インデックスあり</b>:あらかじめ「どの所属コードがどこにあるか」の索引を作っておくので、目的の行へ直接たどり着けます。本の巻末索引で一発で開くイメージです。</li>
+      <li>データ件数が増えるほど、この差は大きく開きます。</li>
+    </ul>
+    <div style="margin-top:12px;">
+      <button id="showPlan" disabled style="font-size:12px;padding:8px 14px;box-shadow:2px 2px 0 var(--ink);">実行計画(EXPLAIN)を表示</button>
+    </div>
+    <div class="plan-box" id="planBox">
+      <table class="plan" id="planTable"></table>
+    </div>
+  </div>
+
+  <div class="speaker">
+    <h4>面接で使うときの一言メモ</h4>
+    「<b>チューニング</b>という言葉で意識していたわけではないのですが、前職でSQLが遅いときに、検索条件のカラムにインデックスを貼ったり、クエリを書き直して速くした経験があります。実際にどれくらい変わるか、簡単なデモを作ってきました。10万件のデータで、インデックスの有無でこれだけ速度が変わります ─ こういった改善を業務でやっていました。」
+  </div>
+
+  <footer>
+    Built with sql.js (SQLite/WASM) · 全処理はブラウザ内で実行 · データはサンプル(自動生成)
+  </footer>
+</div>
+
+<script>
+let db = null;
+let hasIndex = false;
+let slowTime = null, fastTime = null;
+const TARGET = 'D0457';
+const N = 100000;
+
+const $ = id => document.getElementById(id);
+const status = $('status');
+
+function genData() {
+  // 10万件の職員データを生成
+  db.run("CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, dept_code TEXT, joined TEXT);");
+  const stmt = db.prepare("INSERT INTO staff VALUES (?,?,?,?)");
+  db.run("BEGIN TRANSACTION;");
+  for (let i = 1; i <= N; i++) {
+    const dept = 'D' + String(Math.floor(Math.random()*2000)).padStart(4,'0');
+    const y = 2000 + Math.floor(Math.random()*25);
+    stmt.bind([i, 'Staff_'+i, dept, y+'-01-01']);
+    stmt.step();
+    stmt.reset();
+  }
+  // 確実にヒットする行を仕込む
+  for (let k=0;k<40;k++){
+    stmt.bind([N+1+k, 'Target_'+k, TARGET, '2020-01-01']);
+    stmt.step(); stmt.reset();
+  }
+  db.run("COMMIT;");
+  stmt.free();
+}
+
+function measure() {
+  // PRAGMA で計測精度を上げるため複数回平均
+  const runs = 5;
+  let total = 0, rows = 0;
+  for (let i=0;i<runs;i++){
+    const t0 = performance.now();
+    const res = db.exec("SELECT * FROM staff WHERE dept_code='"+TARGET+"'");
+    const t1 = performance.now();
+    total += (t1-t0);
+    rows = res.length ? res[0].values.length : 0;
+  }
+  return { ms: total/runs, rows };
+}
+
+function fmt(ms){ return ms < 1 ? ms.toFixed(3) : ms.toFixed(2); }
+
+function showVerdict(){
+  if (slowTime!=null && fastTime!=null){
+    const ratio = slowTime / fastTime;
+    $('speedup').innerHTML = '約 ' + ratio.toFixed(0) + ' 倍 高速化 <span>(インデックスあり vs なし)</span>';
+    $('verdictText').textContent =
+      'インデックスなし ' + fmt(slowTime) + 'ms → インデックスあり ' + fmt(fastTime) +
+      'ms。同じ結果を返す検索でも、索引設計だけでこれだけ差が出ます。';
+    $('verdict').classList.add('show');
+    // バーの相対表示
+    $('barSlow').style.width = '100%';
+    $('barFast').style.width = Math.max(2,(fastTime/slowTime*100)) + '%';
+  }
+}
+
+initSqlJs({ locateFile: f => 'https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/'+f })
+.then(SQL => {
+  db = new SQL.Database();
+  status.textContent = '⏳ 10万件のサンプルデータを生成中...';
+  setTimeout(()=>{
+    genData();
+    status.innerHTML = '✓ 準備完了 ─ staff テーブルに <b>'+ (N).toLocaleString() +' 件</b>のデータを生成しました。①から順に押してください。';
+    ['runSlow','toggleIdx','runFast','reset','showPlan'].forEach(id=>$(id).disabled=false);
+    $('runFast').disabled = true; // インデックス作成後に有効化
+  }, 50);
+});
+
+$('runSlow').onclick = () => {
+  if (hasIndex){ db.run("DROP INDEX IF EXISTS idx_dept;"); hasIndex=false; $('toggleIdx').classList.remove('on'); $('toggleIdx').textContent='② インデックスを作成する';}
+  const r = measure();
+  slowTime = r.ms;
+  $('timeSlow').innerHTML = fmt(r.ms) + '<span class="unit"> ms</span>';
+  $('rowsSlow').textContent = r.rows + ' 件ヒット / ' + N.toLocaleString() + ' 件を全件走査';
+  showVerdict();
+};
+
+$('toggleIdx').onclick = () => {
+  if (!hasIndex){
+    const t0=performance.now();
+    db.run("CREATE INDEX idx_dept ON staff(dept_code);");
+    const t1=performance.now();
+    hasIndex=true;
+    $('toggleIdx').classList.add('on');
+    $('toggleIdx').textContent='② インデックス作成済 ✓ ('+fmt(t1-t0)+'ms)';
+    $('runFast').disabled=false;
+    status.innerHTML='✓ インデックス <b>idx_dept</b> を作成しました。③で再計測してください。';
+  }
+};
+
+$('runFast').onclick = () => {
+  if(!hasIndex){ alert('先に②でインデックスを作成してください'); return; }
+  const r = measure();
+  fastTime = r.ms;
+  $('timeFast').innerHTML = fmt(r.ms) + '<span class="unit"> ms</span>';
+  $('rowsFast').textContent = r.rows + ' 件ヒット / 索引で直接アクセス';
+  showVerdict();
+};
+
+$('showPlan').onclick = () => {
+  const box=$('planBox'), tbl=$('planTable');
+  if(box.classList.contains('show')){ box.classList.remove('show'); return; }
+  const plan = db.exec("EXPLAIN QUERY PLAN SELECT * FROM staff WHERE dept_code='"+TARGET+"'");
+  let html='<tr><th>id</th><th>detail（実行計画）</th></tr>';
+  if(plan.length){
+    plan[0].values.forEach(row=>{
+      const detail = row[3];
+      const isScan = /SCAN/.test(detail) && !/INDEX/.test(detail);
+      html += '<tr><td>'+row[0]+'</td><td style="color:'+(isScan?'#c8453a':'#2d6a5a')+'">'+detail+'</td></tr>';
+    });
+  }
+  tbl.innerHTML=html;
+  box.classList.add('show');
+  status.innerHTML = hasIndex
+    ? '✓ 実行計画に <b style="color:#2d6a5a">SEARCH ... USING INDEX</b> と出ていれば、索引が使われている証拠です。'
+    : '✓ 実行計画に <b style="color:#c8453a">SCAN</b> と出ています = 全件走査(フルスキャン)している状態です。';
+};
+
+$('reset').onclick = () => {
+  db.run("DROP INDEX IF EXISTS idx_dept;");
+  hasIndex=false; slowTime=null; fastTime=null;
+  $('timeSlow').innerHTML='<span class="pending">未計測</span>';
+  $('timeFast').innerHTML='<span class="pending">未計測</span>';
+  $('rowsSlow').innerHTML='&nbsp;'; $('rowsFast').innerHTML='&nbsp;';
+  $('barSlow').style.width='0'; $('barFast').style.width='0';
+  $('verdict').classList.remove('show');
+  $('toggleIdx').classList.remove('on');
+  $('toggleIdx').textContent='② インデックスを作成する';
+  $('runFast').disabled=true;
+  $('planBox').classList.remove('show');
+  status.innerHTML='✓ リセットしました。①から再度お試しください。';
+};
+</script>
+</body>
+</html>
